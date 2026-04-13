@@ -55,26 +55,6 @@ def retrieve_dense(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any]
           - "metadata": metadata (source, section, effective_date, ...)
           - "score": cosine similarity score
 
-    TODO Sprint 2:
-    1. Embed query bằng cùng model đã dùng khi index (xem index.py)
-    2. Query ChromaDB với embedding đó
-    3. Trả về kết quả kèm score
-
-    Gợi ý:
-        import chromadb
-        from index import get_embedding, CHROMA_DB_DIR
-
-        client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
-        collection = client.get_collection("rag_lab")
-
-        query_embedding = get_embedding(query)
-        results = collection.query(
-            query_embeddings=[query_embedding],
-            n_results=top_k,
-            include=["documents", "metadatas", "distances"]
-        )
-        # Lưu ý: distances trong ChromaDB cosine = 1 - similarity
-        # Score = 1 - distance
     """
     import chromadb
     from index import get_embedding, CHROMA_DB_DIR
@@ -88,9 +68,17 @@ def retrieve_dense(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any]
         n_results=top_k,
         include=["documents", "metadatas", "distances"]
     )
-    # Lưu ý: distances trong ChromaDB cosine = 1 - similarity
-    # Score = 1 - distance
-    return results
+    
+    chunks = []
+    if results["documents"] and len(results["documents"]) > 0:
+        for doc, meta, dist in zip(results["documents"][0], results["metadatas"][0], results["distances"][0]):
+            score = 1 - dist
+            chunks.append({
+                "text": doc,
+                "metadata": meta,
+                "score": score
+            })
+    return chunks
 
 
 # =============================================================================
@@ -105,25 +93,39 @@ def retrieve_sparse(query: str, top_k: int = TOP_K_SEARCH) -> List[Dict[str, Any
     Mạnh ở: exact term, mã lỗi, tên riêng (ví dụ: "ERR-403", "P1", "refund")
     Hay hụt: câu hỏi paraphrase, đồng nghĩa
 
-    TODO Sprint 3 (nếu chọn hybrid):
-    1. Cài rank_bm25: pip install rank-bm25
-    2. Load tất cả chunks từ ChromaDB (hoặc rebuild từ docs)
-    3. Tokenize và tạo BM25Index
-    4. Query và trả về top_k kết quả
-
-    Gợi ý:
+    """
+    try:
         from rank_bm25 import BM25Okapi
-        corpus = [chunk["text"] for chunk in all_chunks]
-        tokenized_corpus = [doc.lower().split() for doc in corpus]
+        import chromadb
+        from index import CHROMA_DB_DIR
+        
+        client = chromadb.PersistentClient(path=str(CHROMA_DB_DIR))
+        collection = client.get_collection("rag_lab")
+        results = collection.get(include=["documents", "metadatas"])
+        
+        all_docs = results.get("documents", [])
+        all_metas = results.get("metadatas", [])
+        if not all_docs:
+            return []
+            
+        tokenized_corpus = [doc.lower().split() for doc in all_docs]
         bm25 = BM25Okapi(tokenized_corpus)
         tokenized_query = query.lower().split()
         scores = bm25.get_scores(tokenized_query)
+        
         top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
-    """
-    # TODO Sprint 3: Implement BM25 search
-    # Tạm thời return empty list
-    print("[retrieve_sparse] Chưa implement — Sprint 3")
-    return []
+        
+        chunks = []
+        for i in top_indices:
+            chunks.append({
+                "text": all_docs[i],
+                "metadata": all_metas[i],
+                "score": float(scores[i])
+            })
+        return chunks
+    except ImportError:
+        print("[retrieve_sparse] Missing rank_bm25. Please run: pip install rank-bm25")
+        return []
 
 
 # =============================================================================
@@ -146,23 +148,37 @@ def retrieve_hybrid(
         dense_weight: Trọng số cho dense score (0-1)
         sparse_weight: Trọng số cho sparse score (0-1)
 
-    TODO Sprint 3 (nếu chọn hybrid):
-    1. Chạy retrieve_dense() → dense_results
-    2. Chạy retrieve_sparse() → sparse_results
-    3. Merge bằng RRF:
-       RRF_score(doc) = dense_weight * (1 / (60 + dense_rank)) +
-                        sparse_weight * (1 / (60 + sparse_rank))
-       60 là hằng số RRF tiêu chuẩn
-    4. Sort theo RRF score giảm dần, trả về top_k
-
-    Khi nào dùng hybrid (từ slide):
-    - Corpus có cả câu tự nhiên VÀ tên riêng, mã lỗi, điều khoản
-    - Query như "Approval Matrix" khi doc đổi tên thành "Access Control SOP"
     """
-    # TODO Sprint 3: Implement hybrid RRF
-    # Tạm thời fallback về dense
-    print("[retrieve_hybrid] Chưa implement RRF — fallback về dense")
-    return retrieve_dense(query, top_k)
+    dense_results = retrieve_dense(query, top_k=top_k*2)
+    sparse_results = retrieve_sparse(query, top_k=top_k*2)
+    
+    # Kết hợp bằng dictionary mapping theo nội dung text để tính RRF nhanh
+    mixed_scores = {}
+    
+    # Tính RRF cho Dense
+    for rank, chunk in enumerate(dense_results, 1):
+        text = chunk["text"]
+        if text not in mixed_scores:
+            mixed_scores[text] = {"chunk": chunk, "score": 0.0}
+        mixed_scores[text]["score"] += dense_weight * (1.0 / (60 + rank))
+        
+    # Tính RRF cho Sparse
+    for rank, chunk in enumerate(sparse_results, 1):
+        text = chunk["text"]
+        if text not in mixed_scores:
+            mixed_scores[text] = {"chunk": chunk, "score": 0.0}
+        mixed_scores[text]["score"] += sparse_weight * (1.0 / (60 + rank))
+        
+    # Sort lại
+    sorted_mixed = sorted(mixed_scores.values(), key=lambda x: x["score"], reverse=True)
+    
+    final_results = []
+    for item in sorted_mixed[:top_k]:
+        chunk = item["chunk"]
+        chunk["score"] = item["score"] # Cập nhật điểm thành điểm lai (hybrid score)
+        final_results.append(chunk)
+
+    return final_results
 
 
 # =============================================================================
@@ -184,25 +200,27 @@ def rerank(
     Funnel logic (từ slide):
       Search rộng (top-20) → Rerank (top-6) → Select (top-3)
 
-    TODO Sprint 3 (nếu chọn rerank):
-    Option A — Cross-encoder:
+    """
+    if not candidates:
+        return []
+    try:
         from sentence_transformers import CrossEncoder
         model = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
         pairs = [[query, chunk["text"]] for chunk in candidates]
         scores = model.predict(pairs)
-        ranked = sorted(zip(candidates, scores), key=lambda x: x[1], reverse=True)
-        return [chunk for chunk, _ in ranked[:top_k]]
-
-    Option B — Rerank bằng LLM (đơn giản hơn nhưng tốn token):
-        Gửi list chunks cho LLM, yêu cầu chọn top_k relevant nhất
-
-    Khi nào dùng rerank:
-    - Dense/hybrid trả về nhiều chunk nhưng có noise
-    - Muốn chắc chắn chỉ 3-5 chunk tốt nhất vào prompt
-    """
-    # TODO Sprint 3: Implement rerank
-    # Tạm thời trả về top_k đầu tiên (không rerank)
-    return candidates[:top_k]
+        
+        # Cập nhật score và sort
+        ranked_candidates = []
+        for chunk, score in zip(candidates, scores):
+            chunk_copy = chunk.copy()
+            chunk_copy["score"] = float(score)
+            ranked_candidates.append(chunk_copy)
+            
+        ranked_candidates.sort(key=lambda x: x["score"], reverse=True)
+        return ranked_candidates[:top_k]
+    except ImportError:
+        print("[rerank] Missing sentence_transformers. Rank kept original.")
+        return candidates[:top_k]
 
 
 # =============================================================================
@@ -304,33 +322,26 @@ def call_llm(prompt: str) -> str:
     """
     Gọi LLM để sinh câu trả lời.
 
-    TODO Sprint 2:
-    Chọn một trong hai:
-
-    Option A — OpenAI (cần OPENAI_API_KEY):
+    """
+    import os
+    if os.getenv("OPENAI_API_KEY"):
         from openai import OpenAI
         client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
         response = client.chat.completions.create(
             model=LLM_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0,     # temperature=0 để output ổn định, dễ đánh giá
+            temperature=0,
             max_tokens=512,
         )
         return response.choices[0].message.content
-
-    Option B — Google Gemini (cần GOOGLE_API_KEY):
+    elif os.getenv("GOOGLE_API_KEY"):
         import google.generativeai as genai
         genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
         model = genai.GenerativeModel("gemini-1.5-flash")
         response = model.generate_content(prompt)
         return response.text
-
-    Lưu ý: Dùng temperature=0 hoặc thấp để output ổn định cho evaluation.
-    """
-    raise NotImplementedError(
-        "TODO Sprint 2: Implement call_llm().\n"
-        "Chọn Option A (OpenAI) hoặc Option B (Gemini) trong TODO comment."
-    )
+    else:
+        raise ValueError("Thiếu OPENAI_API_KEY hoặc GOOGLE_API_KEY trong file .env")
 
 
 def rag_answer(
@@ -448,7 +459,7 @@ def compare_retrieval_strategies(query: str) -> None:
     print(f"Query: {query}")
     print('='*60)
 
-    strategies = ["dense", "hybrid"]  # Thêm "sparse" sau khi implement
+    strategies = ["dense", "sparse", "hybrid"]
 
     for strategy in strategies:
         print(f"\n--- Strategy: {strategy} ---")
@@ -491,10 +502,9 @@ if __name__ == "__main__":
         except Exception as e:
             print(f"Lỗi: {e}")
 
-    # Uncomment sau khi Sprint 3 hoàn thành:
-    # print("\n--- Sprint 3: So sánh strategies ---")
-    # compare_retrieval_strategies("Approval Matrix để cấp quyền là tài liệu nào?")
-    # compare_retrieval_strategies("ERR-403-AUTH")
+    print("\n--- Sprint 3: So sánh strategies ---")
+    compare_retrieval_strategies("Approval Matrix để cấp quyền là tài liệu nào?")
+    compare_retrieval_strategies("ERR-403-AUTH")
 
     print("\n\nViệc cần làm Sprint 2:")
     print("  1. Implement retrieve_dense() — query ChromaDB")
